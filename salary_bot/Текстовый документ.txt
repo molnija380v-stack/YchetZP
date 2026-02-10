@@ -1,0 +1,670 @@
+import logging
+from datetime import datetime, timedelta
+from aiogram import Bot, Dispatcher, types, executor
+from aiogram.dispatcher import FSMContext
+from aiogram.dispatcher.filters import Command
+from aiogram.contrib.fsm_storage.memory import MemoryStorage
+from aiogram.dispatcher.filters.state import State, StatesGroup
+from sqlalchemy import func
+
+import config
+from database import Session, Employee, Operation, OperationLog, Payment
+from keyboards import (
+    get_main_keyboard, 
+    get_employees_keyboard, 
+    get_operations_keyboard,
+    get_confirm_keyboard,
+    get_period_keyboard,
+    get_report_type_keyboard,
+    get_management_keyboard
+)
+from admin_handlers import is_admin, add_admin_command, list_admins_command, remove_admin_command
+
+
+# ==================== НАСТРОЙКА ЛОГИРОВАНИЯ ====================
+logging.basicConfig(level=logging.INFO)
+
+# ==================== ИНИЦИАЛИЗАЦИЯ БОТА ====================
+bot = Bot(token=config.BOT_TOKEN)
+storage = MemoryStorage()
+dp = Dispatcher(bot, storage=storage)
+
+# ==================== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ====================
+def calculate_balance(employee_id, end_date=None):
+    """
+    Рассчитывает баланс сотрудника:
+    - earned: сумма заработанных денег (операции + почасовая работа)
+    - paid: сумма выплат
+    - balance: разница (earned - paid)
+    """
+    with Session() as session:
+        # Рассчитываем заработанное
+        earned_query = session.query(
+            func.sum(
+                func.coalesce(OperationLog.quantity * Operation.cost, 0) +
+                func.coalesce(OperationLog.quantity * Employee.hourly_rate, 0)
+            )
+        ).outerjoin(Operation, OperationLog.operation_id == Operation.id)\
+         .join(Employee, OperationLog.employee_id == Employee.id)\
+         .filter(OperationLog.employee_id == employee_id)\
+         .filter(OperationLog.confirmed == 1)
+        
+        if end_date:
+            earned_query = earned_query.filter(OperationLog.date <= end_date)
+        
+        earned = earned_query.scalar() or 0
+        
+        # Рассчитываем выплаченное
+        paid_query = session.query(func.sum(Payment.amount)).filter(Payment.employee_id == employee_id)
+        if end_date:
+            paid_query = paid_query.filter(Payment.date <= end_date)
+        
+        paid = paid_query.scalar() or 0
+        
+        return {
+            'earned': float(earned),
+            'paid': float(paid),
+            'balance': float(earned - paid)
+        }
+
+def get_period_dates(period):
+    """
+    Возвращает даты начала и конца периода
+    """
+    now = datetime.now()
+    
+    if period == 'today':
+        start_date = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        end_date = now.replace(hour=23, minute=59, second=59, microsecond=999999)
+    elif period == 'week':
+        start_date = now - timedelta(days=now.weekday())
+        start_date = start_date.replace(hour=0, minute=0, second=0, microsecond=0)
+        end_date = now.replace(hour=23, minute=59, second=59, microsecond=999999)
+    elif period == 'month':
+        start_date = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        end_date = now.replace(hour=23, minute=59, second=59, microsecond=999999)
+    elif period == 'year':
+        start_date = now.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+        end_date = now.replace(hour=23, minute=59, second=59, microsecond=999999)
+    else:  # all
+        start_date = None
+        end_date = None
+    
+    return start_date, end_date
+
+# ==================== ОБРАБОТКА ОШИБОК CALLBACK ====================
+@dp.callback_query_handler(lambda c: True, state='*')
+async def handle_all_callbacks(callback: types.CallbackQuery):
+    """Перехватывает все неподписанные callback-запросы"""
+    if callback.data == "cancel":
+        await callback.message.edit_text("❌ Действие отменено.")
+        await callback.answer()
+    else:
+        # Показываем пользователю, что кнопка не работает
+        await callback.answer("⚠️ Эта кнопка временно не работает", show_alert=True)
+
+# ==================== КЛАССЫ СОСТОЯНИЙ FSM ====================
+class WorkEntry(StatesGroup):
+    """Состояния для внесения работы"""
+    selecting_employee = State()
+    selecting_operation = State()
+    entering_quantity = State()
+    confirming = State()
+
+class AddEmployee(StatesGroup):
+    """Состояния для добавления сотрудника"""
+    entering_name = State()
+    entering_hourly_rate = State()
+
+class AddOperation(StatesGroup):
+    """Состояния для добавления операции"""
+    entering_name = State()
+    entering_cost = State()
+
+class EditOperation(StatesGroup):
+    """Состояния для изменения стоимости операции"""
+    selecting_operation = State()
+    entering_new_cost = State()
+
+class PaymentState(StatesGroup):
+    """Состояния для выплаты зарплаты"""
+    selecting_employee = State()
+    entering_amount = State()
+    entering_comment = State()
+
+class ReportState(StatesGroup):
+    """Состояния для генерации отчетов"""
+    selecting_type = State()
+    selecting_period = State()
+
+# ==================== КОМАНДА /START ====================
+@dp.message_handler(Command("start"))
+async def cmd_start(message: types.Message):
+    """Обработчик команды /start"""
+    user_id = str(message.from_user.id)
+    
+    # Проверяем, является ли пользователь администратором
+    if not is_admin(user_id) and user_id != config.MAIN_ADMIN_ID:
+        await message.answer("❌ У вас нет доступа к этому боту. Обратитесь к администратору.")
+        return
+    
+    await message.answer(
+        "👋 Добро пожаловать в бот учета зарплаты!\n"
+        f"Ваш ID: {user_id}\n\n"
+        "Выберите действие:",
+        reply_markup=get_main_keyboard()
+    )
+
+# ==================== КОМАНДЫ АДМИНИСТРАТОРА ====================
+@dp.message_handler(Command("addadmin"))
+async def cmd_addadmin(message: types.Message):
+    await add_admin_command(message)
+
+@dp.message_handler(Command("admins"))
+async def cmd_admins(message: types.Message):
+    await list_admins_command(message)
+
+@dp.message_handler(Command("removeadmin"))
+async def cmd_removeadmin(message: types.Message):
+    await remove_admin_command(message)
+
+# ==================== ГЛАВНОЕ МЕНЮ ====================
+
+# ==================== ВНЕСЕНИЕ РАБОТЫ ====================
+@dp.message_handler(text="📝 Внести работу за смену")
+async def enter_work(message: types.Message, state: FSMContext):
+    """Начало процесса внесения работы"""
+    with Session() as session:
+        employees = session.query(Employee).all()
+    
+    if not employees:
+        await message.answer("❌ Сначала добавьте сотрудников через меню '👥 Добавить сотрудника'")
+        return
+    
+    await message.answer(
+        "Выберите сотрудника:",
+        reply_markup=get_employees_keyboard(employees, "work_employee")
+    )
+    await state.set_state(WorkEntry.selecting_employee)
+
+@dp.callback_query_handler(lambda c: c.data.startswith("work_employee_"), state=WorkEntry.selecting_employee)
+async def select_work_employee(callback: types.CallbackQuery, state: FSMContext):
+    """Обработка выбора сотрудника для работы"""
+    try:
+        employee_id = int(callback.data.split("_")[2])
+        
+        with Session() as session:
+            employee = session.query(Employee).filter(Employee.id == employee_id).first()
+            operations = session.query(Operation).all()
+        
+        await state.update_data(employee_id=employee_id, employee_name=employee.name)
+        
+        await callback.message.edit_text(
+            f"Сотрудник: {employee.name}\n"
+            f"Выберите операцию:",
+            reply_markup=get_operations_keyboard(operations, "work_operation")
+        )
+        await WorkEntry.selecting_operation.set()
+        await callback.answer()  # КРИТИЧЕСКИ ВАЖНО!
+    except Exception as e:
+        await callback.answer(f"Ошибка: {str(e)}", show_alert=True)
+
+@dp.callback_query_handler(lambda c: c.data.startswith("work_operation_"), state=WorkEntry.selecting_operation)
+async def select_work_operation(callback: types.CallbackQuery, state: FSMContext):
+    """Обработка выбора операции"""
+    try:
+        operation_data = callback.data.split("_")[2]
+        
+        if operation_data == "hourly":
+            await state.update_data(operation_id=None, operation_name="Почасовая работа")
+            text = "Введите количество часов:"
+        else:
+            operation_id = int(operation_data)
+            with Session() as session:
+                operation = session.query(Operation).filter(Operation.id == operation_id).first()
+            
+            await state.update_data(operation_id=operation_id, operation_name=operation.name)
+            text = f"Операция: {operation.name}\nВведите количество:"
+        
+        await callback.message.edit_text(text)
+        await WorkEntry.entering_quantity.set()
+        await callback.answer()  # КРИТИЧЕСКИ ВАЖНО!
+    except Exception as e:
+        await callback.answer(f"Ошибка: {str(e)}", show_alert=True)
+
+@dp.message_handler(state=WorkEntry.entering_quantity)
+async def enter_quantity(message: types.Message, state: FSMContext):
+    """Обработка ввода количества"""
+    try:
+        quantity = float(message.text.replace(",", "."))
+        await state.update_data(quantity=quantity)
+        
+        data = await state.get_data()
+        
+        # Рассчитываем сумму
+        if data['operation_id'] is None:
+            with Session() as session:
+                employee = session.query(Employee).filter(Employee.id == data['employee_id']).first()
+                amount = quantity * (employee.hourly_rate or 0)
+        else:
+            with Session() as session:
+                operation = session.query(Operation).filter(Operation.id == data['operation_id']).first()
+                amount = quantity * operation.cost
+        
+        summary = (
+            f"📋 Подтвердите данные:\n\n"
+            f"👤 Сотрудник: {data['employee_name']}\n"
+            f"⚙️ Операция: {data['operation_name']}\n"
+            f"📊 Количество: {quantity}\n"
+            f"💰 Сумма: {amount:.2f} руб.\n\n"
+            f"Дата: {datetime.now().strftime('%d.%m.%Y %H:%M')}"
+        )
+        
+        await message.answer(summary, reply_markup=get_confirm_keyboard())
+        await state.set_state(WorkEntry.confirming)
+        
+    except ValueError:
+        await message.answer("❌ Пожалуйста, введите число:")
+
+@dp.callback_query_handler(lambda c: c.data in ["confirm", "cancel"], state="*")
+async def process_confirmation(callback: types.CallbackQuery, state: FSMContext):
+    """Обработка подтверждения или отмены"""
+    try:
+        if callback.data == "confirm":
+            current_state = await state.get_state()
+            if current_state == WorkEntry.confirming.state:
+                data = await state.get_data()
+                
+                with Session() as session:
+                    log = OperationLog(
+                        employee_id=data['employee_id'],
+                        operation_id=data['operation_id'],
+                        quantity=data['quantity'],
+                        date=datetime.now(),
+                        confirmed=1
+                    )
+                    session.add(log)
+                    session.commit()
+                
+                await callback.message.edit_text("✅ Данные успешно сохранены!")
+            else:
+                await callback.message.edit_text("❌ Неизвестное действие для подтверждения")
+        else:
+            await callback.message.edit_text("❌ Действие отменено.")
+        
+        await state.finish()
+        await callback.answer()  # КРИТИЧЕСКИ ВАЖНО!
+    except Exception as e:
+        await callback.answer(f"Ошибка: {str(e)}", show_alert=True)
+
+# ==================== ДОБАВЛЕНИЕ СОТРУДНИКА ====================
+@dp.message_handler(text="👥 Добавить сотрудника")
+async def add_employee_start(message: types.Message):
+    await message.answer("Введите ФИО сотрудника:")
+    await AddEmployee.entering_name.set()
+
+@dp.message_handler(state=AddEmployee.entering_name)
+async def add_employee_name(message: types.Message, state: FSMContext):
+    await state.update_data(name=message.text)
+    await message.answer("Введите почасовую ставку (0 если оплата только за операции):")
+    await state.set_state(AddEmployee.entering_hourly_rate)
+
+@dp.message_handler(state=AddEmployee.entering_hourly_rate)
+async def add_employee_rate(message: types.Message, state: FSMContext):
+    try:
+        rate = float(message.text.replace(",", "."))
+        data = await state.get_data()
+        
+        with Session() as session:
+            employee = Employee(
+                name=data['name'],
+                hourly_rate=rate
+            )
+            session.add(employee)
+            session.commit()
+        
+        await message.answer(f"✅ Сотрудник {data['name']} добавлен!")
+        await state.finish()
+        
+    except ValueError:
+        await message.answer("❌ Пожалуйста, введите число:")
+
+# ==================== ДОБАВЛЕНИЕ ОПЕРАЦИИ ====================
+@dp.message_handler(text="⚙️ Добавить операцию")
+async def add_operation_start(message: types.Message):
+    await message.answer("Введите название операции:")
+    await AddOperation.entering_name.set()
+
+@dp.message_handler(state=AddOperation.entering_name)
+async def add_operation_name(message: types.Message, state: FSMContext):
+    await state.update_data(name=message.text)
+    await message.answer("Введите стоимость операции:")
+    await state.set_state(AddOperation.entering_cost)
+
+@dp.message_handler(state=AddOperation.entering_cost)
+async def add_operation_cost(message: types.Message, state: FSMContext):
+    try:
+        cost = float(message.text.replace(",", "."))
+        data = await state.get_data()
+        
+        with Session() as session:
+            operation = Operation(
+                name=data['name'],
+                cost=cost
+            )
+            session.add(operation)
+            session.commit()
+        
+        await message.answer(f"✅ Операция '{data['name']}' добавлена с стоимостью {cost} руб.!")
+        await state.finish()
+        
+    except ValueError:
+        await message.answer("❌ Пожалуйста, введите число:")
+
+# ==================== ИЗМЕНЕНИЕ СТОИМОСТИ ОПЕРАЦИИ ====================
+@dp.message_handler(text="💰 Изменить стоимость операции")
+async def edit_operation_start(message: types.Message, state: FSMContext):
+    with Session() as session:
+        operations = session.query(Operation).all()
+    
+    await message.answer(
+        "Выберите операцию для изменения:",
+        reply_markup=get_operations_keyboard(operations, "edit_op")
+    )
+    await state.set_state(EditOperation.selecting_operation)
+
+@dp.callback_query_handler(lambda c: c.data.startswith("edit_op_"), state=EditOperation.selecting_operation)
+async def select_operation_to_edit(callback: types.CallbackQuery, state: FSMContext):
+    operation_id = int(callback.data.split("_")[2])
+    
+    with Session() as session:
+        operation = session.query(Operation).filter(Operation.id == operation_id).first()
+    
+    await state.update_data(operation_id=operation_id, old_cost=operation.cost)
+    await callback.message.edit_text(
+        f"Операция: {operation.name}\n"
+        f"Текущая стоимость: {operation.cost} руб.\n\n"
+        f"Введите новую стоимость:"
+    )
+    await state.set_state(EditOperation.entering_new_cost)
+
+@dp.message_handler(state=EditOperation.entering_new_cost)
+async def enter_new_cost(message: types.Message, state: FSMContext):
+    try:
+        new_cost = float(message.text.replace(",", "."))
+        data = await state.get_data()
+        
+        with Session() as session:
+            operation = session.query(Operation).filter(Operation.id == data['operation_id']).first()
+            operation.cost = new_cost
+            session.commit()
+        
+        await message.answer(
+            f"✅ Стоимость операции изменена!\n"
+            f"Было: {data['old_cost']} руб.\n"
+            f"Стало: {new_cost} руб."
+        )
+        await state.finish()
+        
+    except ValueError:
+        await message.answer("❌ Пожалуйста, введите число:")
+
+# ==================== ВЫПЛАТА ЗАРПЛАТЫ ====================
+@dp.message_handler(text="💸 Выплатить зарплату")
+async def payment_start(message: types.Message, state: FSMContext):
+    with Session() as session:
+        employees = session.query(Employee).all()
+    
+    await message.answer(
+        "Выберите сотрудника для выплаты:",
+        reply_markup=get_employees_keyboard(employees, "payment_emp")
+    )
+    await state.set_state(PaymentState.selecting_employee)
+
+@dp.callback_query_handler(lambda c: c.data.startswith("payment_emp_"), state=PaymentState.selecting_employee)
+async def select_payment_employee(callback: types.CallbackQuery, state: FSMContext):
+    employee_id = int(callback.data.split("_")[2])
+    
+    with Session() as session:
+        employee = session.query(Employee).filter(Employee.id == employee_id).first()
+        balance = calculate_balance(employee_id)
+    
+    await state.update_data(employee_id=employee_id, employee_name=employee.name)
+    
+    await callback.message.edit_text(
+        f"Сотрудник: {employee.name}\n"
+        f"Текущий баланс: {balance['balance']:.2f} руб.\n\n"
+        f"Введите сумму выплаты:"
+    )
+    await state.set_state(PaymentState.entering_amount)
+
+@dp.message_handler(state=PaymentState.entering_amount)
+async def enter_payment_amount(message: types.Message, state: FSMContext):
+    try:
+        amount = float(message.text.replace(",", "."))
+        await state.update_data(amount=amount)
+        
+        data = await state.get_data()
+        balance = calculate_balance(data['employee_id'])
+        
+        if amount > balance['balance']:
+            await message.answer(f"❌ Сумма превышает баланс ({balance['balance']:.2f} руб.). Введите меньшую сумму:")
+            return
+        
+        await message.answer("Введите комментарий к выплате (необязательно):")
+        await state.set_state(PaymentState.entering_comment)
+        
+    except ValueError:
+        await message.answer("❌ Пожалуйста, введите число:")
+
+@dp.message_handler(state=PaymentState.entering_comment)
+async def enter_payment_comment(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    
+    with Session() as session:
+        payment = Payment(
+            employee_id=data['employee_id'],
+            amount=data['amount'],
+            date=datetime.now(),
+            comment=message.text
+        )
+        session.add(payment)
+        session.commit()
+    
+    new_balance = calculate_balance(data['employee_id'])
+    
+    await message.answer(
+        f"✅ Выплата зарегистрирована!\n\n"
+        f"Сотрудник: {data['employee_name']}\n"
+        f"Сумма: {data['amount']:.2f} руб.\n"
+        f"Новый баланс: {new_balance['balance']:.2f} руб."
+    )
+    await state.finish()
+
+# ==================== ОТЧЕТЫ ====================
+@dp.message_handler(text="📊 Отчеты")
+async def reports_menu(message: types.Message):
+    await message.answer(
+        "Выберите тип отчета:",
+        reply_markup=get_report_type_keyboard()
+    )
+
+@dp.callback_query_handler(lambda c: c.data.startswith("report_"))
+async def select_report_type(callback: types.CallbackQuery, state: FSMContext):
+    report_type = callback.data.split("_")[1]
+    await state.update_data(report_type=report_type)
+    
+    await callback.message.edit_text(
+        "Выберите период:",
+        reply_markup=get_period_keyboard()
+    )
+    await state.set_state(ReportState.selecting_period)
+
+@dp.callback_query_handler(lambda c: c.data.startswith("period_"), state=ReportState.selecting_period)
+async def select_period(callback: types.CallbackQuery, state: FSMContext):
+    period = callback.data.split("_")[1]
+    data = await state.get_data()
+    
+    start_date, end_date = get_period_dates(period)
+    
+    if data['report_type'] == 'employees':
+        await generate_employees_report(callback, start_date, end_date)
+    elif data['report_type'] == 'operations':
+        await generate_operations_report(callback, start_date, end_date)
+    
+    await state.finish()
+
+async def generate_employees_report(callback, start_date, end_date):
+    """Генерация отчета по сотрудникам"""
+    with Session() as session:
+        employees = session.query(Employee).all()
+        report_text = "📊 Отчет по сотрудникам:\n\n"
+        
+        for emp in employees:
+            balance = calculate_balance(emp.id, end_date)
+            report_text += (
+                f"👤 {emp.name}\n"
+                f"   📈 Заработано: {balance['earned']:.2f} руб.\n"
+                f"   📤 Выплачено: {balance['paid']:.2f} руб.\n"
+                f"   ⚖️ Баланс: {balance['balance']:.2f} руб.\n\n"
+            )
+        
+        await callback.message.edit_text(report_text)
+
+async def generate_operations_report(callback, start_date, end_date):
+    """Генерация отчета по операциям"""
+    with Session() as session:
+        query = session.query(
+            Operation.name,
+            func.sum(OperationLog.quantity).label('total_quantity'),
+            func.sum(OperationLog.quantity * Operation.cost).label('total_cost')
+        ).join(OperationLog, Operation.id == OperationLog.operation_id)\
+         .filter(OperationLog.confirmed == 1)
+        
+        if start_date:
+            query = query.filter(OperationLog.date >= start_date)
+        if end_date:
+            query = query.filter(OperationLog.date <= end_date)
+        
+        results = query.group_by(Operation.name).all()
+        
+        report_text = "📊 Отчет по операциям:\n\n"
+        for name, quantity, cost in results:
+            report_text += f"⚙️ {name}\n   📦 Количество: {quantity}\n   💰 Сумма: {cost:.2f} руб.\n\n"
+        
+        await callback.message.edit_text(report_text)
+
+# ==================== БАЛАНСЫ СОТРУДНИКОВ ====================
+@dp.message_handler(text="📋 Балансы сотрудников")
+async def show_balances(message: types.Message):
+    with Session() as session:
+        employees = session.query(Employee).all()
+    
+    report_text = "💰 Балансы сотрудников:\n\n"
+    
+    for emp in employees:
+        balance = calculate_balance(emp.id)
+        report_text += (
+            f"👤 {emp.name}\n"
+            f"   📈 Заработано: {balance['earned']:.2f} руб.\n"
+            f"   📤 Выплачено: {balance['paid']:.2f} руб.\n"
+            f"   ⚖️ Баланс: {balance['balance']:.2f} руб.\n\n"
+        )
+    
+    await message.answer(report_text)
+
+# ==================== ВЫГРУЗКА В EXCEL ====================
+@dp.message_handler(text="📥 Выгрузить в Excel")
+async def export_to_excel(message: types.Message):
+    """Базовая реализация выгрузки в Excel"""
+    try:
+        from openpyxl import Workbook
+        from openpyxl.styles import Font
+        
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Отчет"
+        
+        # Заголовки
+        headers = ["Дата", "Сотрудник", "Операция", "Количество", "Стоимость", "Сумма"]
+        for col, header in enumerate(headers, 1):
+            ws.cell(row=1, column=col, value=header).font = Font(bold=True)
+        
+        with Session() as session:
+            operations = session.query(
+                OperationLog.date,
+                Employee.name,
+                Operation.name,
+                OperationLog.quantity,
+                Operation.cost,
+                (OperationLog.quantity * Operation.cost).label('total')
+            ).join(Operation, OperationLog.operation_id == Operation.id)\
+             .join(Employee, OperationLog.employee_id == Employee.id)\
+             .filter(OperationLog.confirmed == 1)\
+             .order_by(OperationLog.date.desc()).all()
+            
+            for row, op in enumerate(operations, 2):
+                ws.cell(row=row, column=1, value=op.date.strftime('%Y-%m-%d'))
+                ws.cell(row=row, column=2, value=op.name_1)
+                ws.cell(row=row, column=3, value=op.name)
+                ws.cell(row=row, column=4, value=op.quantity)
+                ws.cell(row=row, column=5, value=op.cost)
+                ws.cell(row=row, column=6, value=op.total)
+        
+        filename = f"report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+        wb.save(filename)
+        
+        # Отправка файла
+        with open(filename, 'rb') as file:
+            await message.answer_document(file, caption=f"📊 Отчет за {datetime.now().strftime('%d.%m.%Y')}")
+        
+        # Удаление временного файла
+        import os
+        os.remove(filename)
+        
+    except Exception as e:
+        await message.answer(f"❌ Ошибка при создании отчета: {str(e)}")
+
+# ==================== УПРАВЛЕНИЕ ДАННЫМИ ====================
+@dp.message_handler(text="🔧 Управление данными")
+async def manage_data(message: types.Message):
+    await message.answer(
+        "Выберите действие:",
+        reply_markup=get_management_keyboard()
+    )
+
+@dp.callback_query_handler(lambda c: c.data == "list_employees")
+async def list_employees(callback: types.CallbackQuery):
+    with Session() as session:
+        employees = session.query(Employee).all()
+    
+    text = "👥 Список сотрудников:\n\n"
+    for emp in employees:
+        text += f"{emp.id}. {emp.name}"
+        if emp.hourly_rate:
+            text += f" (часовая ставка: {emp.hourly_rate} руб.)"
+        text += "\n"
+    
+    await callback.message.edit_text(text)
+
+@dp.callback_query_handler(lambda c: c.data == "list_operations")
+async def list_operations(callback: types.CallbackQuery):
+    with Session() as session:
+        operations = session.query(Operation).all()
+    
+    text = "⚙️ Список операций:\n\n"
+    for op in operations:
+        text += f"{op.id}. {op.name} - {op.cost} руб.\n"
+    
+    await callback.message.edit_text(text)
+
+# ==================== ОБРАБОТКА ОТМЕНЫ ====================
+@dp.callback_query_handler(lambda c: c.data == "cancel", state="*")
+async def cancel_action(callback: types.CallbackQuery, state: FSMContext):
+    await callback.message.edit_text("❌ Действие отменено.")
+    await state.finish()
+
+# ==================== ЗАПУСК БОТА ====================
+if __name__ == "__main__":
+    print("Бот запущен...")
+    executor.start_polling(dp, skip_updates=True)
